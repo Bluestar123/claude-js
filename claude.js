@@ -15,8 +15,22 @@ const openaiClient = new OpenAI({
     baseURL: 'https://api.deepseek.com',
     apiKey: process.env.DEEPSEEK_API_KEY,
 })
+
+// 引入 mcp模块
+import { connectMcpServer, getMcpOpenAITools, isMcpTool, callMcpTool, closeMcpConnection } from './mcp_client.js'
+// skill 相关
+import { loadSkills, enrichSystem, parseSlash, getSkill } from './skills.js'
+
+
 // 系统提示角色
-const SYSTEM_PROMPT = 'You are a helpful assistant.'
+const SYSTEM_PROMPT_BASE = `You are a helpful assistant.
+当需要执行某些操作时可以跳用mcp工具
+`
+// 系统指令
+let agentSystemInstruction = SYSTEM_PROMPT_BASE
+
+// 后台拉起子进程注册表
+const backgroundProcesses = new Map()
 
 const rl = readline.createInterface({
     input: process.stdin, // 标准输入流
@@ -123,7 +137,8 @@ class ListDir {
 
 
 // 定义工具,每个工具的用途和参数结构
-const MODEL_TOOL_DEFINATIONS = [
+// 放本地自带的工具列表
+const LOCAL_MODEL_TOOL_DEFINATIONS = [
     {
         type: 'function',
         function: {
@@ -211,7 +226,10 @@ const MODEL_TOOL_DEFINATIONS = [
             description: `Run a command in the shell, 不要cd切换目录，
             短命令阻塞直至结束，疑似开发服务器designing会在后台拉起，
             长命令会启动一个后台进程，并返回进程ID和命令，输出会通过日志查看
-            常驻： pnpm dev\ npm start\ falsk run 等后台运行，约8s后回传pid与启动阶段日志
+            常驻： pnpm dev\ npm start\ falsk run 等后台运行，约8s后回传pid与启动阶段日志,
+            task_list: '列出所有后台任务',
+            task_logs <pid> '查看后台任务日志', 
+            task_stop <pid> '停止后台任务',
             `,
             parameters: {
                 type: 'object',
@@ -224,8 +242,32 @@ const MODEL_TOOL_DEFINATIONS = [
                 required: ['command'],
             },
         },
-    }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'readSkill',
+            description: 'Read the content of a skill,加载完整正文',
+            parameters: {
+                type: 'object',
+                properties: {
+                    skill: {
+                        type: 'string',
+                        description: 'The name of the skill to read',
+                    },
+                },
+                required: ['skill'],
+            },
+        },
+    },
 ]
+// 定义变量，当前激活的工具定义
+let activeModelToolDefinitions = [...LOCAL_MODEL_TOOL_DEFINATIONS]
+
+function refreshModelToolDefinitions() {
+    // 合并本地工具和mcp工具列表
+    activeModelToolDefinitions = [...LOCAL_MODEL_TOOL_DEFINATIONS, ...getMcpOpenAITools()]
+}
 
 // 将子进程的输出结果进行解码
 function decodeResultBuffer(buffer) {
@@ -267,9 +309,97 @@ function bindStreamToBuffers(stream, buffers) {
         buffers.push(data)
     })
 }
+// 定义用户审批函数，用户执行shell命令前 用户进行审批
+function askCommandApproval(command) {
+    // 返回异步审批
+    return new Promise((resolve) => {
+        // 定义潜逃提示词函数，如果用户输入无效，递归调用
+        const prompt = () => {
+            console.log(`\n[命令审批] 即将执行`)
+            console.log(` ${command}`)
+            console.log('1. 本次同意')
+            console.log('2. 永久同意')
+            console.log('3. 拒绝')
+            rl.question('请选择1、2、3\n', (answer) => {
+                const choice = answer.trim()
+                if (choice === '1') resolve({ approve: true })
+                else if (choice === '2') {
+                    alwaysApproveCommands = true
+                    console.log('永久同意执行该命令, 不再询问')
+                    resolve({ approve: true })
+                }
+                else if (choice === '3') resolve({ approve: false })
+                else {
+                    console.log('无效的选择，请重新输入')
+                    prompt()
+                }
+            })
+        }
+        prompt()
+    })
+}
+// 是否全部统一审批
+let alwaysApproveCommands = false
 class RunCommand {
+    handleBackgroundTaskControlCommand(command) {
+        // 判断是否是 tasklist 指令，不区分大小写，后面可带空格或行尾
+        if (/^task_list(\s|$)/i.test(command)) {
+            if (backgroundProcesses.size === 0) {
+                return 'No background tasks found'
+            }
+            return 'List of background tasks:\n' + Array.from(backgroundProcesses.keys()).join('\n')
+        }
+        // 匹配pid志龙，获取制定后台进程的日志
+        const logsMatch = /^task_logs\s+(\d+)\s*$/i.exec(command.trim())
+        if (logsMatch) {
+            // 从匹配结果中获取pid进程数字，拿到pid
+            const pid = Number.parseInt(logsMatch[1], 10)
+            if (!backgroundProcesses.has(pid)) return `未登记的后台 pid ：${pid}`
+            // 获取pid对应的缓冲区
+            const { buffers } = backgroundProcesses.get(pid)
+            const text = tailTextLines(buffersToText(buffers), CONFIG.backgroundLogPreviewLines)
+            return `[PID ${pid} 最近的输出] \n ${text || '(暂无输出)'}`
+        }
+
+        const stopMatch = /^task_stop\s+(\d+)\s*$/i.exec(command.trim())
+        if (stopMatch) {
+            // 从匹配结果中获取pid进程数字，拿到pid
+            const pid = Number.parseInt(stopMatch[1], 10)
+            if (!backgroundProcesses.has(pid)) return `未登记的后台 pid ：${pid}`
+            const { child } = backgroundProcesses.get(pid)
+            try {
+                if (process.platform === 'win32') {
+                    spawnSync(`taskkill /PID ${pid} /F`, { shell: true, stdio: 'ignore' })
+                } else {
+                    process.kill(-pid, 'SIGKILL')
+                }
+
+                return `Task ${pid} stopped`
+            } catch (err) {
+                child.kill('SIGKILL')
+            }
+            backgroundProcesses.delete(pid)
+            return `Task ${pid} stopped`
+        }
+        return null
+    }
     // 异步方式运行commandline命令，接受包含command字段
     async run({ command }) {
+        // 处理后台任务控制命令
+        const backgroundTaskControlreply = this.handleBackgroundTaskControlCommand(command)
+        // 如果是后台任务控制命令，返回结果
+        if (backgroundTaskControlreply) return backgroundTaskControlreply
+        // 用户审批
+        if (!alwaysApproveCommands) {
+            // 异步请求用户命令行命令进行批准
+            const decision = await askCommandApproval(command)
+            // 用户拒绝
+            if (!decision.approve) {
+                return '命令已拒绝 ' + command
+            }
+        }
+
+
         if (looksLikeLongrunningCommand(command)) {
             // 异步方式运行
             return this.runBackgroundCommandLine(command)
@@ -290,6 +420,16 @@ class RunCommand {
         bindStreamToBuffers(child.stderr, buffers)
         // 获取子进程的 pid
         const pid = child.pid
+        // 将子进程添加到后台进程注册表， 存储
+        backgroundProcesses.set(pid, {
+            child,
+            buffers,
+            command
+        })
+        // 当子进程退出时，从后台进程注册表中删除
+        child.once('exit', () => {
+            backgroundProcesses.delete(pid)
+        })
         // 等待子进程启动完成
         await delay(CONFIG.backgroundWarmupMs)
         const output = buffers.length > 0 ? Buffer.concat(buffers).toString('utf-8') : '(暂无输出)'
@@ -316,12 +456,20 @@ class RunCommand {
             `Command failed with status ${result.status}\n${merged}` : merged
     }
 }
+
+class ReadSkill {
+    async run({ skill: skillName }) {
+        const skill = getSkill(skillName)
+        return skill ? skill.body : 'Skill not found'
+    }
+}
 const toolhandlerByName = {
     readFile: new ReadText(),
     writeFile: new WriteText(),
     editFile: new EditText(),
     listDir: new ListDir(),
     runCommand: new RunCommand(),
+    readSkill: new ReadSkill(),
 }
 
 // 定义askline，返回 promise ，用于异步获取用户输入
@@ -335,11 +483,23 @@ const askLine = () => {
 // 定义 一步函数，驱动智能体 连续推理，知道获的文件回复
 const CONFIG = {
     agentMaxSteps: 100,
-    backgroundWarmupMs: 8000 // 后台预热时间，单位毫秒
+    backgroundWarmupMs: 8000, // 后台预热时间，单位毫秒
+    backgroundLogPreviewLines: 50 // 后台任务日志预览行数   
 }
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function buffersToText(buffers) {
+    const chunks = buffers.filter(chunk => chunk !== null)
+    return chunks.length > 0 ? decodeResultBuffer(Buffer.concat(chunks)) : ''
+}
+
+// 获取文本的最后几行
+function tailTextLines(text, lines) {
+    if (!text) return ''
+    return text.split(/\r?\n/).slice(-lines).join('\n')
 }
 
 // 定义一步函数，
@@ -351,13 +511,16 @@ async function executeSingleToolCall(toolCallPayload) {
         parsedArgs = JSON.parse(toolCallPayload.function.arguments)
     } catch (err) {
     }
-    console.log('工具调用', name, parsedArgs)
+    // 存放工具调用结果的变量
+    let textResult
+    if (isMcpTool(name)) {
+        textResult = await callMcpTool(name, parsedArgs)
+    } else {
+        const handler = toolhandlerByName[name]
+        // 判断是否有工具处理器
+        textResult = handler ? await handler.run(parsedArgs) : 'Tool not found'
+    }
 
-    const handler = toolhandlerByName[name]
-    // 判断是否有工具处理器
-    const textResult = handler ? await handler.run(parsedArgs) : 'Tool not found'
-
-    console.log('工具调用结果', textResult)
     return {
         role: 'tool',
         tool_call_id: toolCallPayload.id,
@@ -376,12 +539,11 @@ async function runAgentUntilreplayOrMaxSteps(messages) {
         const completion = await openaiClient.chat.completions.create({
             model: 'deepseek-v4-pro',
             messages,
-            tools: MODEL_TOOL_DEFINATIONS, // 给模型使用工具的能力
+            tools: activeModelToolDefinitions, // 给模型使用工具的能力
             tool_choice: 'auto', // 自动选择工具
         })
 
         const assistentMessage = completion.choices[0].message
-        // console.log(`Assistant: ${JSON.stringify(assistentMessage)}`)
         // 把助手信息添加到消息列表中
         messages.push(assistentMessage)
 
@@ -393,9 +555,26 @@ async function runAgentUntilreplayOrMaxSteps(messages) {
         }
 
         // 并发执行工具调用， 等待工具调用结果后返回
-        const toolResponses = await Promise.all(calls.map(executeSingleToolCall))
+        // const toolResponses = await Promise.all(calls.map(executeSingleToolCall))
+
+        // 判断是否存在顺序执行，写 读，不能并行
+        const sequential = calls.some(tool_call => tool_call.function.name === 'runCommand')
+        let toolResponses = []
+        // 如果要串行
+        if (sequential) {
+            // 按顺序调用，将结果放到数组中
+            for (const tool_call of calls) {
+                const res = await executeSingleToolCall(tool_call)
+                toolResponses.push(
+                    res
+                )
+            }
+        } else {
+            toolResponses = await Promise.all(calls.map(executeSingleToolCall))
+        }
+
+
         for (const toolResponse of toolResponses) {
-            console.log(JSON.stringify(toolResponse))
             messages.push(toolResponse)
         }
     }
@@ -411,11 +590,23 @@ async function main() {
     // 创建工作区目录
     await fsp.mkdir(WORKSPACE_ROOT, { recursive: true })
 
-    const messages = [
-        { role: 'system', content: SYSTEM_PROMPT }
-    ]
+    // 异步加载所有技能
+    await loadSkills()
+    agentSystemInstruction = enrichSystem(SYSTEM_PROMPT_BASE)
+    // 当claude启动时 ，链接mcp服务
+    try {
+        // 链接mcp 后，刷新工具列表
+        await connectMcpServer()
+        refreshModelToolDefinitions()
+    } catch (error) {
+        console.error('Failed to connect to MCP server:', error.message)
+    }
+
     // 无限循环，持续读取用户输入
     for (; ;) {
+        const messages = [
+            { role: 'system', content: agentSystemInstruction }
+        ]
         // 等用户输入完成
         const line = await askLine()
 
@@ -427,14 +618,23 @@ async function main() {
         // 如果用户输入 q | quit，则退出循环
         if (input === 'q' || input === 'quit') {
             rl.close()
+            await closeMcpConnection().catch(error => {
+                console.error('Failed to close MCP connection:', error.message)
+            })
             break
         }
-        messages.push({ role: 'user', content: input })
+        // 解析用户输入的/命令
+        const slash = parseSlash(line)
+        const userContent = slash ?
+            `请安Skill/${slash.skill.name}执行:\n\n ${slash.skill.body}` + `${slash.args ? '\n\n用户补充:\n\n' : ''}${slash.args}` : line
+
+
+        messages.push({ role: 'user', content: userContent })
         // 调用 openai的api，发送消息获取回复
         const reply = await runAgentUntilreplayOrMaxSteps(messages)
 
         if (reply) {
-            console.log(`Assistant: ${reply}`)
+            console.log(`Assistant: ${reply} `)
         }
 
         // const completion = await openaiClient.chat.completions.create({
@@ -442,9 +642,9 @@ async function main() {
         //     messages,
         // })
         // const reply = completion.choices[0].message.content
-        // console.log(`Assistant: ${reply}`)
+        // console.log(`Assistant: ${ reply } `)
         // messages.push({ role: 'assistant', content: reply })
     }
 }
 
-main()
+main().catch(console.log)
